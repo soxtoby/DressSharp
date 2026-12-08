@@ -22,6 +22,13 @@ enum MSBuildEvaluationKind
 
 interface IMSBuildEvaluator
 {
+    /// <summary>
+    /// Whether a target is a file-based app, a C# file that MSBuild wraps in a project of its own,
+    /// rather than a project.
+    /// </summary>
+    static bool IsFileApp(string target) =>
+        Path.GetExtension(target).Equals(".cs", StringComparison.OrdinalIgnoreCase);
+
     ValueTask<MSBuildEvaluation> EvaluateAsync(
         string target,
         string configuration,
@@ -53,7 +60,7 @@ sealed class DotNetMSBuildEvaluator : IMSBuildEvaluator
             {
                 WorkingDirectory = Path.GetDirectoryName(target)!,
             };
-        if (kind == MSBuildEvaluationKind.Compilation && IsFileApp(target))
+        if (kind == MSBuildEvaluationKind.Compilation && IMSBuildEvaluator.IsFileApp(target))
         {
             // Only `build` accepts a file-based app, which it wraps in a project of its own. It is
             // kept to that case: `build` also starts the SDK's background workload-manifest update,
@@ -102,9 +109,6 @@ sealed class DotNetMSBuildEvaluator : IMSBuildEvaluator
         }
     }
 
-    static bool IsFileApp(string target) =>
-        Path.GetExtension(target).Equals(".cs", StringComparison.OrdinalIgnoreCase);
-
     static string FirstDiagnostic(string error, string output)
     {
         var diagnostic = string.IsNullOrWhiteSpace(error) ? output : error;
@@ -117,4 +121,18 @@ sealed record MSBuildEvaluation(
     bool Succeeded,
     IReadOnlyDictionary<string, string> Properties,
     IReadOnlyList<string> CompileItems,
-    string Diagnostic);
+    string Diagnostic)
+{
+    /// <summary>
+    /// The frameworks a project's declaration names, each of which the SDK builds on its own. A
+    /// project outside the SDK names none.
+    /// </summary>
+    internal static List<string> Frameworks(IReadOnlyDictionary<string, string> properties) =>
+        ListValues(properties.GetValueOrDefault("TargetFrameworks")) is { Count: > 0 } frameworks
+            ? frameworks
+            : ListValues(properties.GetValueOrDefault("TargetFramework"));
+
+    /// <summary>The values of a property that MSBuild reads as a list.</summary>
+    internal static List<string> ListValues(string? value) =>
+        (value ?? "").Split([';', ','], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToList();
+}

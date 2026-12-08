@@ -7,7 +7,8 @@ namespace DressSharp.Parsing;
 sealed class ParseContextResolver(string discoveryRoot, IMSBuildEvaluator? evaluator = null)
 {
     readonly string _discoveryRoot = Path.GetFullPath(discoveryRoot);
-    readonly IMSBuildEvaluator _evaluator = evaluator ?? new MSBuildEvaluationCache(new InProcessMSBuildEvaluator(new DotNetMSBuildEvaluator()));
+    readonly IMSBuildEvaluator _evaluator = evaluator
+        ?? MSBuildEvaluationCache.ForUser(new InProcessMSBuildEvaluator(new DotNetMSBuildEvaluator()));
     readonly bool _ownsEvaluator = evaluator is null;
 
     /// <remarks>A resolver answers once; the evaluator it made for itself is released when it has.</remarks>
@@ -29,41 +30,73 @@ sealed class ParseContextResolver(string discoveryRoot, IMSBuildEvaluator? evalu
 
     async ValueTask<ResolvedParseContexts> ResolveCore(
         IReadOnlyList<string> paths,
-        string? configuration,
+        string? requestedConfiguration,
         CancellationToken cancellationToken)
     {
-        var selected = paths.Select(Path.GetFullPath).Distinct(PathComparer).ToArray();
-        var contexts = selected.ToDictionary(path => path, _ => new List<ProjectContext>(), PathComparer);
+        var configuration = requestedConfiguration ?? "Debug";
+        var selected = paths.Select(Path.GetFullPath).Distinct(FilePaths.Comparer).ToArray();
+        var contexts = selected.ToDictionary(path => path, _ => new List<ProjectContext>(), FilePaths.Comparer);
 
         // A project nearly always owns the files beneath its own directory, so the projects on the
         // way up from each selected file are asked first. Enumerating every project under the root
         // and consulting the cache for each costs more than formatting a handful of files, and is
         // only needed when a file is linked into a project that lives somewhere else.
         var ancestors = AncestorProjects(selected);
-        await EvaluateAsync(ancestors, configuration ?? "Debug", contexts, cancellationToken);
+        await EvaluateAsync(ancestors.Keys, configuration, contexts, cancellationToken);
+
+        // A file a project leaves out may have been added since an earlier run remembered the
+        // project, so the projects that hadn't seen one are asked again before the search widens.
+        var outdated = Reconcile(ancestors, configuration, contexts);
+        if (outdated.Count > 0)
+        {
+            foreach (var projectContexts in contexts.Values)
+                projectContexts.RemoveAll(context => outdated.Contains(context.Project));
+            await EvaluateAsync(outdated, configuration, contexts, cancellationToken);
+            Reconcile(ancestors.Where(pair => outdated.Contains(pair.Key)), configuration, contexts);
+        }
+
         if (contexts.Values.Any(projectContexts => projectContexts.Count == 0))
         {
             var remaining = Directory.EnumerateFiles(_discoveryRoot, "*.csproj", SearchOption.AllDirectories)
-                .Where(project => !ancestors.Contains(project));
-            await EvaluateAsync(remaining, configuration ?? "Debug", contexts, cancellationToken);
+                .Where(project => !ancestors.ContainsKey(project));
+            await EvaluateAsync(remaining, configuration, contexts, cancellationToken);
         }
         foreach (var projectContexts in contexts.Values)
         {
-            projectContexts.Sort((left, right) => PathComparer.Compare(left.Project, right.Project) is var byProject && byProject != 0
+            projectContexts.Sort((left, right) => FilePaths.Comparer.Compare(left.Project, right.Project) is var byProject && byProject != 0
                 ? byProject
                 : string.CompareOrdinal(left.Framework, right.Framework));
         }
 
-        var results = new Dictionary<string, ParseContextResolution>(PathComparer);
+        var results = new Dictionary<string, ParseContextResolution>(FilePaths.Comparer);
         foreach (var path in selected)
         {
             if (contexts[path].Count == 0)
-                results[path] = await ResolveFileAppAsync(path, configuration ?? "Debug", cancellationToken);
+                results[path] = await ResolveFileAppAsync(path, configuration, cancellationToken);
             else
                 results[path] = ResolveOwned(path, contexts[path]);
         }
         return new(results, SkippedProjectWarnings(selected, contexts));
     }
+
+    /// <summary>
+    /// Tells the cache which of the selected files beneath each project's folder the project leaves
+    /// out, and returns the projects it remembered from an earlier run that hadn't seen one of them.
+    /// Only a cache remembers, so only one has any.
+    /// </summary>
+    HashSet<string> Reconcile(
+        IEnumerable<KeyValuePair<string, string[]>> filesBeneath,
+        string configuration,
+        IReadOnlyDictionary<string, List<ProjectContext>> contexts) =>
+        _evaluator is MSBuildEvaluationCache cache
+            ? filesBeneath
+                .Where(pair => cache.Reconcile(
+                    pair.Key,
+                    configuration,
+                    pair.Value.Where(file => !contexts[file].Any(context => FilePaths.Comparer.Equals(context.Project, pair.Key)))))
+                .Select(pair => pair.Key)
+                .ToHashSet(FilePaths.Comparer)
+            : [];
 
     /// <summary>
     /// One message per project that could not be read, naming how many of the selected files it keeps
@@ -73,7 +106,7 @@ sealed class ParseContextResolver(string discoveryRoot, IMSBuildEvaluator? evalu
         IReadOnlyList<string> selected,
         IReadOnlyDictionary<string, List<ProjectContext>> contexts)
     {
-        var failures = new Dictionary<string, (string Diagnostic, HashSet<string> Paths)>(PathComparer);
+        var failures = new Dictionary<string, (string Diagnostic, HashSet<string> Paths)>(FilePaths.Comparer);
         foreach (var path in selected)
         {
             foreach (var context in contexts[path])
@@ -81,39 +114,55 @@ sealed class ParseContextResolver(string discoveryRoot, IMSBuildEvaluator? evalu
                 if (context.Diagnostic is null)
                     continue;
                 if (!failures.TryGetValue(context.Project, out var failure))
-                    failures[context.Project] = failure = (context.Diagnostic, new HashSet<string>(PathComparer));
+                    failures[context.Project] = failure = (context.Diagnostic, new HashSet<string>(FilePaths.Comparer));
                 failure.Paths.Add(path);
             }
         }
 
-        return failures.OrderBy(pair => pair.Key, PathComparer)
+        return failures.OrderBy(pair => pair.Key, FilePaths.Comparer)
             .Select(pair => $"skipping {pair.Value.Paths.Count} {(pair.Value.Paths.Count == 1 ? "file" : "files")} in {pair.Key}: {pair.Value.Diagnostic}")
             .ToList();
     }
 
-    HashSet<string> AncestorProjects(IEnumerable<string> paths)
+    /// <summary>The projects in the directories above the files, each with the files beneath it.</summary>
+    Dictionary<string, string[]> AncestorProjects(IEnumerable<string> paths)
     {
-        var projects = new HashSet<string>(PathComparer);
-        var visited = new HashSet<string>(PathComparer);
-        foreach (var path in paths)
+        var projectsAbove = new Dictionary<string, string[]>(FilePaths.Comparer);
+        return paths
+            .SelectMany(path => ProjectsAbove(Path.GetDirectoryName(path), projectsAbove).Select(project => (Project: project, Path: path)))
+            .GroupBy(pair => pair.Project, FilePaths.Comparer)
+            .ToDictionary(group => group.Key, group => group.Select(pair => pair.Path).ToArray(), FilePaths.Comparer);
+    }
+
+    /// <summary>
+    /// The projects in a directory and the directories above it, up to the root, each directory's
+    /// remembered in <paramref name="known"/> so that the files in it don't look again.
+    /// </summary>
+    string[] ProjectsAbove(string? directory, Dictionary<string, string[]> known)
+    {
+        if (directory is null)
+            return [];
+
+        if (!known.TryGetValue(directory, out var projects))
         {
-            for (var directory = Path.GetDirectoryName(path);
-                 directory is not null && IsUnder(directory, _discoveryRoot) && visited.Add(directory);
-                 directory = Path.GetDirectoryName(directory))
-            {
-                if (Directory.Exists(directory))
-                    projects.UnionWith(Directory.EnumerateFiles(directory, "*.csproj", SearchOption.TopDirectoryOnly));
-            }
+            projects = FilePaths.IsUnder(directory, _discoveryRoot)
+                ? [.. ProjectsIn(directory), .. ProjectsAbove(Path.GetDirectoryName(directory), known)]
+                : [];
+            known[directory] = projects;
         }
         return projects;
     }
+
+    static IEnumerable<string> ProjectsIn(string directory) =>
+        Directory.Exists(directory) ? Directory.EnumerateFiles(directory, "*.csproj", SearchOption.TopDirectoryOnly) : [];
 
     Task EvaluateAsync(
         IEnumerable<string> projects,
         string configuration,
         IReadOnlyDictionary<string, List<ProjectContext>> contexts,
         CancellationToken cancellationToken) =>
-        Task.WhenAll(projects.Order(PathComparer).Select(project => AddProjectContextsAsync(project, configuration, contexts, cancellationToken).AsTask()));
+        Task.WhenAll(
+            projects.Order(FilePaths.Comparer).Select(project => AddProjectContextsAsync(project, configuration, contexts, cancellationToken).AsTask()));
 
     /// <remarks>
     /// The symbols a file compiles with are added by an SDK target that only the build of one
@@ -134,9 +183,7 @@ sealed class ParseContextResolver(string discoveryRoot, IMSBuildEvaluator? evalu
             return;
         }
 
-        var frameworks = Split(declared.Properties.GetValueOrDefault("TargetFrameworks"));
-        if (frameworks.Count == 0)
-            frameworks = Split(declared.Properties.GetValueOrDefault("TargetFramework"));
+        var frameworks = MSBuildEvaluation.Frameworks(declared.Properties);
         if (frameworks.Count == 0)
         {
             AddContexts(project, "", declared, contexts);
@@ -181,7 +228,7 @@ sealed class ParseContextResolver(string discoveryRoot, IMSBuildEvaluator? evalu
     static void FailProject(string project, string diagnostic, IReadOnlyDictionary<string, List<ProjectContext>> contexts)
     {
         var failed = ProjectContext.Failed(project, $"project evaluation failed. {diagnostic}");
-        foreach (var path in contexts.Keys.Where(path => IsUnder(path, Path.GetDirectoryName(project)!)))
+        foreach (var path in contexts.Keys.Where(path => FilePaths.IsUnder(path, Path.GetDirectoryName(project)!)))
             AddContext(contexts[path], failed);
     }
 
@@ -230,18 +277,11 @@ sealed class ParseContextResolver(string discoveryRoot, IMSBuildEvaluator? evalu
             && generatesDocumentation
                 ? DocumentationMode.Diagnose
                 : DocumentationMode.Parse;
-        return new(languageVersion, documentationMode: documentationMode, preprocessorSymbols: Split(properties.GetValueOrDefault("DefineConstants")));
+        return new(
+            languageVersion,
+            documentationMode: documentationMode,
+            preprocessorSymbols: MSBuildEvaluation.ListValues(properties.GetValueOrDefault("DefineConstants")));
     }
-
-    static List<string> Split(string? value) =>
-        (value ?? "").Split([';', ','], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToList();
-
-    static bool IsUnder(string path, string directory) =>
-        Path.GetRelativePath(directory, path) is var relative
-        && relative != ".."
-        && !relative.StartsWith($"..{Path.DirectorySeparatorChar}", StringComparison.Ordinal);
-
-    static readonly StringComparer PathComparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
 
     static CSharpParseOptions Fallback { get; } = new(LanguageVersion.Latest.MapSpecifiedToEffectiveVersion(), documentationMode: DocumentationMode.Parse);
 

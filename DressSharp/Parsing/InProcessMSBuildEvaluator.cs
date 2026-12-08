@@ -34,7 +34,7 @@ sealed class InProcessMSBuildEvaluator(IMSBuildEvaluator fallback) : IMSBuildEva
         MSBuildEvaluationKind kind,
         CancellationToken cancellationToken)
     {
-        if (IsFileApp(target) || !TryRegister())
+        if (IMSBuildEvaluator.IsFileApp(target) || !TryRegister())
             return fallback.EvaluateAsync(target, configuration, targetFramework, kind, cancellationToken);
         return new(EvaluateInProcessAsync(target, configuration, targetFramework, kind, cancellationToken));
     }
@@ -55,9 +55,6 @@ sealed class InProcessMSBuildEvaluator(IMSBuildEvaluator fallback) : IMSBuildEva
 
     [MethodImpl(MethodImplOptions.NoInlining)]
     void DisposeEngine() => _engine?.Dispose();
-
-    static bool IsFileApp(string target) =>
-        Path.GetExtension(target).Equals(".cs", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
     /// Points the process at the SDK that <c>dotnet</c> would run from the current directory, once.

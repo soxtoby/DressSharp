@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Changed
+- The project evaluation cache keeps one entry per project and configuration, in `DressSharp/evaluations` under the local application data folder (`%LOCALAPPDATA%` on Windows), and removes entries whose project no longer exists or that no run has used for 30 days. Files in the previous `DressSharp/msbuild` cache, which gained an entry every time a project's inputs changed, are removed once no run has written them for 30 days.
+
+### Fixed
+- A file added to a project since DressSharp last read the project is formatted with the project's settings, such as its preprocessor symbols, instead of as a file outside any project. With the .NET 11 SDK, v0.6.0 failed on such a file with "Language version '15.0' is newer than bundled Roslyn".
+- A file outside any project is read again after a .NET SDK is installed or removed, instead of keeping the language version and symbols that the previous SDK gave it.
+
 ## v0.7.0
 
 ### Changed

@@ -10,6 +10,7 @@ namespace DressSharp.UnitTests;
 public sealed class ParseContextResolverTests : IDisposable
 {
     readonly string root = Path.Combine(Path.GetTempPath(), $"DressSharp-{Guid.NewGuid():N}");
+    readonly string cacheRoot = Path.Combine(Path.GetTempPath(), $"DressSharp-cache-{Guid.NewGuid():N}");
 
     [Fact]
     public async Task Every_framework_is_a_context_in_framework_order_and_configuration_is_forwarded()
@@ -257,6 +258,91 @@ public sealed class ParseContextResolverTests : IDisposable
     }
 
     [Fact]
+    public async Task File_added_to_a_project_remembered_from_an_earlier_run_is_parsed_with_the_project()
+    {
+        var first = File("First.cs");
+        var project = File("App.csproj");
+        var evaluator = new FakeEvaluator
+            {
+                [project, null, Kind.Declaration] = Success(("TargetFramework", "net10.0")),
+                [project, "net10.0", Kind.Compilation] = Success(first, ("TargetFramework", "net10.0"), ("LangVersion", "latest"), ("DefineConstants", "APP")),
+            };
+        await ResolveRemembering(evaluator, first);
+        var second = File("Added/Second.cs");
+        evaluator[project, "net10.0", Kind.Compilation] = Success(
+            [first, second],
+            ("TargetFramework", "net10.0"),
+            ("LangVersion", "latest"),
+            ("DefineConstants", "APP"));
+        evaluator[second, null, Kind.Compilation] = Success(second, ("LangVersion", "latest"), ("DefineConstants", "NO_PROJECT"));
+
+        var result = await ResolveRemembering(evaluator, second);
+
+        result.Options!.PreprocessorSymbolNames.ShouldMatch(["APP"]);
+    }
+
+    [Fact]
+    public async Task File_added_to_two_projects_is_parsed_with_both_when_only_one_has_changed_since_an_earlier_run()
+    {
+        var first = File("First.cs");
+        var unchanged = File("Unchanged.csproj");
+        var changed = File("Changed.csproj");
+        var evaluator = new FakeEvaluator
+            {
+                [unchanged, null, Kind.Declaration] = Success(("TargetFramework", "net10.0")),
+                [unchanged, "net10.0", Kind.Compilation] = Success(
+                    first,
+                    ("TargetFramework", "net10.0"),
+                    ("LangVersion", "latest"),
+                    ("DefineConstants", "UNCHANGED")),
+                [changed, null, Kind.Declaration] = Success(("TargetFramework", "net10.0")),
+                [changed, "net10.0", Kind.Compilation] = Success(first, ("TargetFramework", "net10.0"), ("LangVersion", "latest"), ("DefineConstants", "CHANGED")),
+            };
+        await ResolveRemembering(evaluator, first);
+        var second = File("Second.cs");
+        System.IO.File.WriteAllText(changed, "<Project Sdk=\"Microsoft.NET.Sdk\" />");
+        evaluator[unchanged, "net10.0", Kind.Compilation] = Success(
+            [first, second],
+            ("TargetFramework", "net10.0"),
+            ("LangVersion", "latest"),
+            ("DefineConstants", "UNCHANGED"));
+        evaluator[changed, "net10.0", Kind.Compilation] = Success(
+            [first, second],
+            ("TargetFramework", "net10.0"),
+            ("LangVersion", "latest"),
+            ("DefineConstants", "CHANGED"));
+
+        var result = await ResolveRemembering(evaluator, second);
+
+        result.Contexts.Select(context => context.PreprocessorSymbolNames.Single()).ShouldMatch(["CHANGED", "UNCHANGED"]);
+    }
+
+    [Fact]
+    public async Task Files_its_project_leaves_out_are_answered_from_the_cache_after_the_runs_that_first_find_them()
+    {
+        var included = File("Included.cs");
+        var project = File("App.csproj");
+        var evaluator = new FakeEvaluator
+            {
+                [project, null, Kind.Declaration] = Success(("TargetFramework", "net10.0")),
+                [project, "net10.0", Kind.Compilation] = Success(included, ("TargetFramework", "net10.0"), ("LangVersion", "latest")),
+            };
+        await ResolveRemembering(evaluator, included);
+        var first = File("FirstExcluded.cs");
+        var second = File("SecondExcluded.cs");
+        evaluator[first, null, Kind.Compilation] = Success(first, ("LangVersion", "latest"), ("DefineConstants", "NO_PROJECT"));
+        evaluator[second, null, Kind.Compilation] = Success(second, ("LangVersion", "latest"), ("DefineConstants", "NO_PROJECT"));
+        await ResolveRemembering(evaluator, first);
+        await ResolveRemembering(evaluator, second);
+        var earlierRequests = evaluator.Requests.Count;
+
+        var result = await ResolveRemembering(evaluator, first);
+
+        result.Options!.PreprocessorSymbolNames.ShouldMatch(["NO_PROJECT"]);
+        evaluator.Requests.Count.ShouldBe(earlierRequests);
+    }
+
+    [Fact]
     public async Task Dotnet_evaluation_includes_generated_framework_symbols()
     {
         var directory = new DirectoryInfo(AppContext.BaseDirectory);
@@ -298,6 +384,16 @@ public sealed class ParseContextResolverTests : IDisposable
         return results.Files[file];
     }
 
+    /// <summary>Resolves the file as a run of its own would, with a cache that outlives the run.</summary>
+    async Task<DressSharp.Architecture.ParseContextResolution> ResolveRemembering(FakeEvaluator evaluator, string file)
+    {
+        var cache = new MSBuildEvaluationCache(evaluator, Path.Combine(cacheRoot, "evaluations"), null);
+        var results = await new ParseContextResolver(root, cache).Resolve([file], null, TestContext.Current.CancellationToken);
+        cache.Dispose();
+        await (cache.Sweeping ?? Task.CompletedTask);
+        return results.Files[file];
+    }
+
     string File(string name)
     {
         Directory.CreateDirectory(root);
@@ -307,10 +403,13 @@ public sealed class ParseContextResolverTests : IDisposable
         return path;
     }
 
-    static MSBuildEvaluation Success(params (string Key, string Value)[] properties) => Success(null, properties);
+    static MSBuildEvaluation Success(params (string Key, string Value)[] properties) => Success([], properties);
 
     static MSBuildEvaluation Success(string? compileItem, params (string Key, string Value)[] properties) =>
-        new(true, properties.ToDictionary(item => item.Key, item => item.Value), compileItem is null ? [] : [compileItem], "");
+        Success(compileItem is null ? [] : [compileItem], properties);
+
+    static MSBuildEvaluation Success(string[] compileItems, params (string Key, string Value)[] properties) =>
+        new(true, properties.ToDictionary(item => item.Key, item => item.Value), compileItems, "");
 
     static MSBuildEvaluation Failure(string diagnostic) => new(false, new Dictionary<string, string>(), [], diagnostic);
 
@@ -318,8 +417,8 @@ public sealed class ParseContextResolverTests : IDisposable
 
     public void Dispose()
     {
-        if (Directory.Exists(root))
-            Directory.Delete(root, true);
+        foreach (var directory in new[] { root, cacheRoot }.Where(Directory.Exists))
+            Directory.Delete(directory, true);
         GC.SuppressFinalize(this);
     }
 
